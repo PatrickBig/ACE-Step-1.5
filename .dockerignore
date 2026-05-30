@@ -28,6 +28,7 @@ build/
 # Virtual environments
 .venv/
 venv/
+venv_rocm/
 env/
 
 # IDE / editor files

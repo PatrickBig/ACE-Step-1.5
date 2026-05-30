@@ -1,0 +1,247 @@
+# =============================================================================
+# ACE-Step 1.5 — AMD ROCm Dockerfile
+# =============================================================================
+#
+# Portable AMD GPU support for Linux. HSA_OVERRIDE_GFX_VERSION is a runtime
+# env var — one image works across all AMD GPU families; set the right value
+# when starting the container.
+#
+# Build (defaults — ROCm 6.3 base, PyTorch rocm6.3 wheels):
+#   docker build -f Dockerfile.rocm -t acestep-rocm .
+#
+# Build with a different ROCm base (e.g. 7.2):
+#   docker build -f Dockerfile.rocm \
+#     --build-arg ROCM_VERSION=7.2.0 \
+#     -t acestep-rocm .
+#
+# Run — Strix Halo / RDNA3.5 (Radeon 8060S, gfx1151):
+#   docker run --device /dev/kfd --device /dev/dri \
+#     --group-add video \
+#     -e HSA_OVERRIDE_GFX_VERSION=11.5.1 \
+#     -p 7860:7860 \
+#     -v $(pwd)/checkpoints:/app/checkpoints \
+#     -v $(pwd)/gradio_outputs:/app/gradio_outputs \
+#     acestep-rocm
+#
+# Run — REST API server:
+#   docker run --device /dev/kfd --device /dev/dri \
+#     --group-add video \
+#     -e HSA_OVERRIDE_GFX_VERSION=11.5.1 \
+#     -e ACESTEP_MODE=api \
+#     -p 8001:8001 \
+#     -v $(pwd)/checkpoints:/app/checkpoints \
+#     acestep-rocm
+#
+# HSA_OVERRIDE_GFX_VERSION reference (leave unset for ROCm auto-detect):
+#   gfx1100  RX 7900 XTX / XT (RDNA3)            -> 11.0.0
+#   gfx1101  RX 7800 XT / 7700 XT (RDNA3)        -> 11.0.1
+#   gfx1102  RX 7600 (RDNA3)                      -> 11.0.2
+#   gfx1151  Strix Halo 8060S / 890M (RDNA3.5)   -> 11.5.1
+#   gfx1200  RX 9070 XT (RDNA4)                   -> 12.0.0
+#
+# To find your GPU's GFX version: rocminfo | grep gfx
+#
+# Notes:
+#   - LM backend is locked to "pt" (PyTorch) — nano-vllm/flash-attn are not
+#     supported on ROCm and will be bypassed automatically.
+#   - torchcodec is excluded (CUDA-only); ACE-Step uses soundfile as fallback.
+#   - torchao is installed but may not function on all ROCm versions.
+#   - Models are mounted as volumes at runtime, not baked into the image.
+#
+# =============================================================================
+
+# ==================== Build arguments ====================
+ARG ROCM_VERSION=7.2
+# PyTorch ROCm wheel index suffix — rocm6.3 wheels are compatible with ROCm 7.x
+# hosts. Override if AMD publishes newer wheels: e.g. rocm7.0
+ARG PYTORCH_ROCM_ARCH=rocm6.3
+ARG PYTHON_VERSION=3.11
+
+# ==================== Base image ====================
+FROM rocm/dev-ubuntu-22.04:${ROCM_VERSION}
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV LANG=C.UTF-8
+ENV LC_ALL=C.UTF-8
+
+# ==================== System packages ====================
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        software-properties-common \
+        build-essential \
+        git \
+        curl \
+        wget \
+        # Audio libraries
+        libsndfile1 \
+        libsndfile1-dev \
+        ffmpeg \
+        # Python build deps
+        libffi-dev \
+        libssl-dev \
+    && add-apt-repository ppa:deadsnakes/ppa \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        python3.11 \
+        python3.11-dev \
+        python3.11-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+# Make python3.11 the default python interpreter
+RUN update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1 \
+    && update-alternatives --install /usr/bin/python python /usr/bin/python3.11 1 \
+    && ln -sf /usr/bin/python3.11 /usr/local/bin/python3 \
+    && ln -sf /usr/bin/python3.11 /usr/local/bin/python
+
+# ==================== pip ====================
+RUN curl -sS https://bootstrap.pypa.io/get-pip.py | python3.11 \
+    && pip install --no-cache-dir --upgrade pip setuptools wheel
+
+# ==================== PyTorch ROCm wheels ====================
+# Build arg must be re-declared after FROM.
+ARG PYTORCH_ROCM_ARCH=rocm6.3
+
+RUN pip install --no-cache-dir \
+        torch torchvision torchaudio \
+        --index-url "https://download.pytorch.org/whl/${PYTORCH_ROCM_ARCH}"
+
+# ==================== ACE-Step Python dependencies ====================
+# Excluded from standard install:
+#   torchcodec  — CUDA-only; ACE-Step auto-falls back to soundfile on ROCm
+#
+# torchao is attempted but may silently degrade on older ROCm — quantization
+# features will be unavailable if it fails, generation still works.
+RUN pip install --no-cache-dir \
+        "transformers>=4.51.0,<4.58.0" \
+        "diffusers>=0.37.0" \
+        "gradio==6.2.0" \
+        "matplotlib>=3.7.5" \
+        "scipy>=1.10.1" \
+        "soundfile>=0.13.1" \
+        "loguru>=0.7.3" \
+        "einops>=0.8.1" \
+        "accelerate>=1.12.0" \
+        "fastapi>=0.110.0" \
+        "diskcache" \
+        "uvicorn[standard]>=0.27.0" \
+        "numba>=0.63.1" \
+        "vector-quantize-pytorch>=1.27.15" \
+        "toml" \
+        "safetensors" \
+        "modelscope" \
+        "peft>=0.18.0" \
+        "lycoris-lora" \
+        "lightning>=2.0.0" \
+        "tensorboard>=2.20.0" \
+        "typer-slim>=0.21.1" \
+        "xxhash" \
+        "pyyaml" \
+        "pytorch-wavelets>=1.3.0" \
+        "pywavelets>=1.9.0" \
+        "bitsandbytes>=0.49.0" \
+        "setuptools<72"
+
+RUN pip install --no-cache-dir "torchao>=0.16.0,<0.17.0" \
+    || echo "WARNING: torchao install failed — quantization will be unavailable"
+
+# ==================== Project source ====================
+WORKDIR /app
+COPY . /app/
+
+# ==================== nano-vllm (local package) ====================
+# Install for tokenizer support even though the LM backend will use PyTorch.
+# --no-deps avoids pulling flash-attn, which is CUDA-only.
+RUN pip install --no-cache-dir --no-deps /app/acestep/third_parts/nano-vllm
+
+# ==================== Runtime directories ====================
+RUN mkdir -p /app/checkpoints /app/gradio_outputs /app/output
+
+# ==================== ROCm environment ====================
+# HSA_OVERRIDE_GFX_VERSION is intentionally NOT set here so it defaults to
+# auto-detect. Pass it at runtime via -e or docker-compose environment.
+# See the header comment for values by GPU model.
+ENV MIOPEN_FIND_MODE=FAST
+ENV TOKENIZERS_PARALLELISM=false
+
+# Bind to all interfaces for Docker port-mapping
+ENV GRADIO_SERVER_NAME=0.0.0.0
+ENV ACESTEP_API_HOST=0.0.0.0
+
+# Default startup mode: "gradio" for the web UI, "api" for the REST server
+ENV ACESTEP_MODE=gradio
+
+# Auto-initialize models on startup
+ENV ACESTEP_INIT_SERVICE=true
+
+# Default models (override via env or .env file)
+ENV ACESTEP_CONFIG_PATH=acestep-v15-turbo
+ENV ACESTEP_LM_MODEL_PATH=acestep-5Hz-lm-4B
+
+# ROCm must use the PyTorch backend — nano-vllm's vllm path requires flash-attn
+ENV ACESTEP_LLM_BACKEND=pt
+
+# ==================== Ports ====================
+# 7860 = Gradio web UI | 8001 = REST API server
+EXPOSE 7860 8001
+
+# ==================== Health check ====================
+HEALTHCHECK --interval=60s --timeout=10s --start-period=120s --retries=3 \
+    CMD curl -sf http://localhost:${GRADIO_PORT:-7860}/ > /dev/null 2>&1 \
+     || curl -sf http://localhost:${ACESTEP_API_PORT:-8001}/health > /dev/null 2>&1 \
+     || exit 1
+
+# ==================== Entrypoint ====================
+COPY <<'ENTRYPOINT_EOF' /app/docker-entrypoint-rocm.sh
+#!/usr/bin/env bash
+set -e
+
+# Unset HSA_OVERRIDE_GFX_VERSION if empty — let ROCm auto-detect the GPU
+[ -z "${HSA_OVERRIDE_GFX_VERSION:-}" ] && unset HSA_OVERRIDE_GFX_VERSION
+
+echo "==========================================="
+echo "  ACE-Step 1.5 — AMD ROCm Container"
+echo "==========================================="
+echo "Mode      : ${ACESTEP_MODE}"
+echo "Python    : $(python3 --version 2>&1)"
+echo "PyTorch   : $(python3 -c 'import torch; print(torch.__version__)' 2>/dev/null || echo 'N/A')"
+echo "GFX arch  : ${HSA_OVERRIDE_GFX_VERSION:-auto-detect}"
+
+if python3 -c 'import torch; assert torch.cuda.is_available()' 2>/dev/null; then
+    echo "HIP/ROCm  : $(python3 -c 'import torch; print(getattr(torch.version, "hip", "N/A"))')"
+    echo "GPU       : $(python3 -c 'import torch; print(torch.cuda.get_device_name(0))')"
+    echo "Memory    : $(python3 -c 'import torch; p=torch.cuda.get_device_properties(0); print(f\"{p.total_memory/1024**3:.1f} GB\")')"
+else
+    echo "ROCm GPU  : NOT AVAILABLE"
+    echo "           Ensure /dev/kfd and /dev/dri are passed through."
+    echo "           Container user must be in the 'video' group."
+    echo "           Try: --device /dev/kfd --device /dev/dri --group-add video"
+fi
+echo "==========================================="
+
+INIT_ARGS=""
+if [ "${ACESTEP_INIT_SERVICE:-true}" = "true" ]; then
+    INIT_ARGS="--init_service true"
+    [ -n "${ACESTEP_CONFIG_PATH:-}" ]   && INIT_ARGS="${INIT_ARGS} --config_path ${ACESTEP_CONFIG_PATH}"
+    [ -n "${ACESTEP_LM_MODEL_PATH:-}" ] && INIT_ARGS="${INIT_ARGS} --init_llm true --lm_model_path ${ACESTEP_LM_MODEL_PATH}"
+    echo "Auto-init : DiT=${ACESTEP_CONFIG_PATH:-auto}  LM=${ACESTEP_LM_MODEL_PATH:-none}"
+fi
+
+if [ "${ACESTEP_MODE}" = "api" ]; then
+    echo "Starting REST API server on 0.0.0.0:${ACESTEP_API_PORT:-8001} ..."
+    exec python3 -m acestep.api_server \
+        --host "${ACESTEP_API_HOST:-0.0.0.0}" \
+        --port "${ACESTEP_API_PORT:-8001}" \
+        ${ACESTEP_EXTRA_ARGS:-}
+else
+    echo "Starting Gradio UI on 0.0.0.0:${GRADIO_PORT:-7860} ..."
+    exec python3 -m acestep.acestep_v15_pipeline \
+        --server-name "${GRADIO_SERVER_NAME:-0.0.0.0}" \
+        --port "${GRADIO_PORT:-7860}" \
+        --backend "${ACESTEP_LLM_BACKEND:-pt}" \
+        ${INIT_ARGS} \
+        ${ACESTEP_EXTRA_ARGS:-}
+fi
+ENTRYPOINT_EOF
+
+RUN chmod +x /app/docker-entrypoint-rocm.sh
+
+ENTRYPOINT ["/app/docker-entrypoint-rocm.sh"]

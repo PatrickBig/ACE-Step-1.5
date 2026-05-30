@@ -1,0 +1,109 @@
+# =============================================================================
+# ACE-Step 1.5 — Docker Compose (AMD ROCm)
+# =============================================================================
+#
+# Usage:
+#   docker compose -f docker-compose.rocm.yml up --build
+#   docker compose -f docker-compose.rocm.yml up -d
+#   docker compose -f docker-compose.rocm.yml down
+#   docker compose -f docker-compose.rocm.yml logs -f
+#
+#   # REST API server instead of Gradio:
+#   ACESTEP_MODE=api docker compose -f docker-compose.rocm.yml up
+#
+# GPU configuration — set HSA_OVERRIDE_GFX_VERSION for your GPU:
+#
+#   # Strix Halo / Radeon 8060S / 890M (gfx1151, RDNA3.5):
+#   HSA_OVERRIDE_GFX_VERSION=11.5.1 docker compose -f docker-compose.rocm.yml up
+#
+#   # RX 7900 XTX / XT (gfx1100, RDNA3):
+#   HSA_OVERRIDE_GFX_VERSION=11.0.0 docker compose -f docker-compose.rocm.yml up
+#
+#   # RX 9070 XT (gfx1200, RDNA4):
+#   HSA_OVERRIDE_GFX_VERSION=12.0.0 docker compose -f docker-compose.rocm.yml up
+#
+# Alternatively, add HSA_OVERRIDE_GFX_VERSION to your .env file so you don't
+# need to prefix every command.
+#
+# Build with a specific ROCm version:
+#   ROCM_VERSION=7.2.0 docker compose -f docker-compose.rocm.yml build
+#
+# =============================================================================
+
+services:
+  acestep:
+    build:
+      context: .
+      dockerfile: Dockerfile.rocm
+      args:
+        # ROCm base image version — must match an available rocm/dev-ubuntu-22.04 tag
+        ROCM_VERSION: ${ROCM_VERSION:-7.2}
+        # PyTorch wheel index — rocm6.3 wheels are compatible with ROCm 7.x hosts
+        PYTORCH_ROCM_ARCH: ${PYTORCH_ROCM_ARCH:-rocm6.3}
+    image: acestep-rocm:latest
+    container_name: acestep-rocm
+
+    # ---- AMD GPU device access ----
+    # /dev/kfd  — AMD GPU compute (ROCm kernel fusion driver)
+    # /dev/dri  — Direct Rendering Infrastructure (GPU render/display nodes)
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+
+    # The container process must be in the 'video' group to access /dev/dri
+    group_add:
+      - video
+
+    # ROCm requires unrestricted seccomp for some HSA operations
+    security_opt:
+      - seccomp:unconfined
+
+    # ---- Environment ----
+    env_file:
+      - path: .env
+        required: false
+
+    environment:
+      # GPU arch override — set to your GPU's GFX version (see Dockerfile.rocm header).
+      # Leave empty to let ROCm auto-detect (may not work for newer/unsupported GPUs).
+      - HSA_OVERRIDE_GFX_VERSION=${HSA_OVERRIDE_GFX_VERSION:-}
+      # Fast MIOpen kernel selection — avoids multi-minute hangs on first inference
+      - MIOPEN_FIND_MODE=FAST
+      - TOKENIZERS_PARALLELISM=false
+      - ACESTEP_MODE=${ACESTEP_MODE:-gradio}
+      # PyTorch backend required — nano-vllm/vllm path uses flash-attn (CUDA-only)
+      - ACESTEP_LLM_BACKEND=pt
+      - ACESTEP_INIT_SERVICE=${ACESTEP_INIT_SERVICE:-true}
+      - ACESTEP_CONFIG_PATH=${ACESTEP_CONFIG_PATH:-acestep-v15-turbo}
+      - ACESTEP_LM_MODEL_PATH=${ACESTEP_LM_MODEL_PATH:-acestep-5Hz-lm-4B}
+      - ACESTEP_EXTRA_ARGS=${ACESTEP_EXTRA_ARGS:-}
+
+    # ---- Ports ----
+    ports:
+      - "${GRADIO_PORT:-7860}:7860"
+      - "${API_PORT:-8001}:8001"
+
+    # ---- Persistent volumes ----
+    volumes:
+      - ./checkpoints:/app/checkpoints
+      - hf_cache:/root/.cache/huggingface
+      - ./gradio_outputs:/app/gradio_outputs
+      - ./output:/app/output
+
+    # ---- Shared memory for PyTorch DataLoader ----
+    shm_size: "2gb"
+
+    restart: unless-stopped
+
+    healthcheck:
+      test: >-
+        curl -sf http://localhost:7860/ > /dev/null 2>&1 ||
+        curl -sf http://localhost:8001/health > /dev/null 2>&1 ||
+        exit 1
+      interval: 30s
+      timeout: 10s
+      start_period: 300s
+      retries: 3
+
+volumes:
+  hf_cache:
